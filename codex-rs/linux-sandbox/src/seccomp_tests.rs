@@ -6,6 +6,7 @@ use super::NetworkSeccompMode;
 use super::ProxyRouting;
 use super::install_network_seccomp_filter_on_current_thread;
 use super::network_seccomp_mode;
+use super::restrict_pathname_socket_creation;
 use super::set_no_new_privs;
 use super::should_install_network_seccomp;
 use codex_protocol::protocol::NetworkSandboxPolicy;
@@ -15,9 +16,14 @@ use seccompiler::SeccompAction;
 use seccompiler::SeccompFilter;
 use seccompiler::apply_filter;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::SocketAddr;
+use std::os::unix::net::UnixListener;
 use test_case::test_case;
 
 #[test_case(NetworkSeccompMode::Restricted, libc::EPERM; "restricted")]
+#[test_case(NetworkSeccompMode::RestrictedWithAbstractUnixListeners, libc::EPERM; "restricted_with_abstract_listeners")]
 #[test_case(NetworkSeccompMode::ProxyRouted(ProxyRouting::Explicit), libc::EPERM; "explicit_proxy")]
 #[test_case(NetworkSeccompMode::ProxyRouted(ProxyRouting::TransparentTcp), libc::EPERM; "transparent_tcp")]
 #[test_case(NetworkSeccompMode::VmSocketRestricted, libc::ENOSYS; "vm_socket_only")]
@@ -124,6 +130,31 @@ fn restricted_network_without_proxy_routing_uses_restricted_mode() {
 }
 
 #[test]
+fn abstract_listeners_do_not_allow_pathname_socket_creation() {
+    let dir = tempfile::tempdir().expect("create writable test directory");
+    let pathname = dir.path().join("listener");
+    std::thread::spawn(move || {
+        set_no_new_privs().expect("set no_new_privs");
+        if !restrict_pathname_socket_creation().expect("install Landlock ruleset") {
+            return;
+        }
+        install_network_seccomp_filter_on_current_thread(
+            NetworkSeccompMode::RestrictedWithAbstractUnixListeners,
+            /*managed_network*/ None,
+        )
+        .expect("install seccomp filter");
+
+        let name = format!("codex-sandbox-listener-{}", std::process::id());
+        let addr = SocketAddr::from_abstract_name(name).expect("build abstract address");
+        let _listener = UnixListener::bind_addr(&addr).expect("bind and listen on abstract socket");
+        let err = UnixListener::bind(pathname).expect_err("reject a pathname socket");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    })
+    .join()
+    .expect("socket probe thread should succeed");
+}
+
+#[test]
 fn full_network_without_managed_proxy_skips_network_seccomp_mode() {
     assert_eq!(
         network_seccomp_mode(
@@ -216,9 +247,9 @@ fn x32_restricted_syscalls_are_denied(mode: NetworkSeccompMode) {
 fn x32_preserves_allowed_calls_and_socket_conditions(mode: NetworkSeccompMode) {
     std::thread::spawn(move || {
         let socket_domain = match mode {
-            NetworkSeccompMode::Restricted | NetworkSeccompMode::VmSocketRestricted => {
-                libc::AF_UNIX
-            }
+            NetworkSeccompMode::Restricted
+            | NetworkSeccompMode::RestrictedWithAbstractUnixListeners
+            | NetworkSeccompMode::VmSocketRestricted => libc::AF_UNIX,
             NetworkSeccompMode::ProxyRouted(_) => libc::AF_INET,
         };
         let mut allowed = vec![

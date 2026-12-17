@@ -21,6 +21,7 @@ use std::fs::File;
 use std::fs::Metadata;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -39,6 +40,10 @@ use codex_protocol::protocol::WritableRoot;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use ignore::WalkState;
 use ignore::overrides::OverrideBuilder;
+use rustix::fs::Access;
+use rustix::fs::AtFlags;
+use rustix::fs::CWD;
+use rustix::fs::accessat;
 
 /// Linux "platform defaults" that keep common system binaries and dynamic
 /// libraries readable when a split filesystem policy requests `:minimal`.
@@ -65,10 +70,14 @@ pub(crate) const WSLG_DISTRO_ROOT: &str = "/mnt/wslg/distro";
 pub(crate) struct BwrapOptions {
     /// Whether to mount a fresh `/proc`; disabled by `--no-proc` or mount fallback.
     pub mount_proc: bool,
+    /// Enter the cwd used to resolve relative TMPDIR even if PWD names a hidden alias.
+    pub require_command_cwd: bool,
     /// Explicitly reuse the caller's PID namespace instead of creating one.
     pub inherit_pid_namespace: bool,
     /// How networking should be configured inside the bubblewrap sandbox.
     pub network_mode: BwrapNetworkMode,
+    /// Discover and expose GPU character devices for the real command launch.
+    pub mount_gpu_devices: bool,
     /// Hide the WSL Windows interop socket from commands with restricted filesystem access.
     pub mask_wsl_interop: bool,
     /// Whether the host exposes WSLg's duplicate distro root, which must be hidden
@@ -85,8 +94,10 @@ impl Default for BwrapOptions {
     fn default() -> Self {
         Self {
             mount_proc: true,
+            require_command_cwd: false,
             inherit_pid_namespace: false,
             network_mode: BwrapNetworkMode::FullAccess,
+            mount_gpu_devices: false,
             mask_wsl_interop: false,
             mask_wslg_distro: false,
             glob_scan_max_depth: None,
@@ -268,7 +279,7 @@ fn create_bwrap_flags_full_filesystem(command: Vec<String>, options: BwrapOption
         "--bind".to_string(),
         "/".to_string(),
         "/".to_string(),
-        // Preserve nodev on the root bind while exposing only standard devices.
+        // Preserve nodev on the root bind and start with standard devices.
         "--dev".to_string(),
         "/dev".to_string(),
         // Restore shared memory without exposing other host devices.
@@ -280,6 +291,9 @@ fn create_bwrap_flags_full_filesystem(command: Vec<String>, options: BwrapOption
         "--unshare-user".to_string(),
         "--unshare-ipc".to_string(),
     ];
+    if options.mount_gpu_devices {
+        append_gpu_device_mounts(&mut args, gpu_devices(), std::iter::empty::<&Path>());
+    }
     if !options.inherit_pid_namespace {
         args.push("--unshare-pid".to_string());
     }
@@ -607,6 +621,7 @@ fn create_filesystem_args(
         append_unreadable_root_args(&mut bwrap_args, unreadable_root, &allowed_write_paths)?;
     }
 
+    let mut applied_read_only = Vec::new();
     for writable_root in &sorted_writable_roots {
         let root = writable_root.root.as_path();
         let symlink_target = canonical_target_if_symlinked_path(root);
@@ -707,6 +722,7 @@ fn create_filesystem_args(
                 &allowed_write_paths,
                 &daemon_directories,
             )?;
+            applied_read_only.push(subpath);
         }
         // Protect the registry only where a writable bind exposes it. Apply
         // this before deny masks so a denied parent stays hidden, rather than
@@ -756,6 +772,18 @@ fn create_filesystem_args(
         append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
     }
 
+    if options.mount_gpu_devices {
+        // Mount after the last /dev overlay while respecting existing policy masks.
+        append_gpu_device_mounts(
+            &mut bwrap_args.args,
+            gpu_devices(),
+            unreadable_roots
+                .iter()
+                .chain(&applied_read_only)
+                .map(PathBuf::as_path),
+        );
+    }
+
     if options.mask_wslg_distro
         && !unreadable_roots.iter().any(|denied| {
             let distro = Path::new(WSLG_DISTRO_ROOT);
@@ -791,6 +819,67 @@ fn append_metadata_path_masks_for_writable_root(
         let path = root.join(name);
         if !read_only_subpaths.iter().any(|subpath| subpath == &path) {
             read_only_subpaths.push(path);
+        }
+    }
+}
+
+fn gpu_devices() -> Vec<PathBuf> {
+    let dev = Path::new("/dev");
+    if !is_trusted_device_directory(dev) {
+        return Vec::new();
+    }
+
+    let mut devices = ["nvidiactl", "nvidia-uvm", "kfd"]
+        .map(|name| dev.join(name))
+        .to_vec();
+    for (directory, prefix) in [(dev.to_path_buf(), "nvidia"), (dev.join("dri"), "renderD")] {
+        if !is_trusted_device_directory(&directory) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        devices.extend(entries.filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let index = name.to_str()?.strip_prefix(prefix)?;
+            (!index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| entry.path())
+        }));
+    }
+    devices.retain(|path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_char_device())
+            && accessat(
+                CWD,
+                path.as_path(),
+                Access::READ_OK | Access::WRITE_OK,
+                AtFlags::empty(),
+            )
+            .is_ok()
+    });
+    devices.sort_unstable();
+    devices
+}
+
+fn is_trusted_device_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+    })
+}
+
+fn append_gpu_device_mounts<'a>(
+    args: &mut Vec<String>,
+    devices: Vec<PathBuf>,
+    blocked_paths: impl Iterator<Item = &'a Path>,
+) {
+    let blocked_paths = blocked_paths.collect::<Vec<_>>();
+    for device in devices {
+        if !blocked_paths
+            .iter()
+            .any(|blocked| device.starts_with(blocked))
+        {
+            let path = path_to_string(&device);
+            args.extend(["--dev-bind-try".to_string(), path.clone(), path]);
         }
     }
 }

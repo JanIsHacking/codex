@@ -4,6 +4,8 @@
 //! The legacy Landlock filesystem implementation is retained here, but the
 //! helper rejects legacy mode for filesystem-restricted policies.
 use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use codex_network_proxy::ManagedNetworkSandboxContext;
@@ -23,6 +25,7 @@ use landlock::Compatible;
 use landlock::Ruleset;
 use landlock::RulesetAttr;
 use landlock::RulesetCreatedAttr;
+use landlock::RulesetStatus;
 use seccompiler::BpfProgram;
 use seccompiler::SeccompAction;
 use seccompiler::SeccompCmpArgLen;
@@ -47,6 +50,7 @@ pub(crate) fn apply_sandbox_policies_to_current_thread(
     network_sandbox_policy: NetworkSandboxPolicy,
     cwd: &Path,
     apply_landlock_fs: bool,
+    private_network_namespace: bool,
     managed_network: Option<&ManagedNetworkSandboxContext>,
     proxy_routing: Option<ProxyRouting>,
 ) -> Result<()> {
@@ -75,6 +79,19 @@ pub(crate) fn apply_sandbox_policies_to_current_thread(
     }
 
     if let Some(mode) = network_seccomp_mode {
+        // CUDA listens on an abstract Unix socket during initialization. In an
+        // isolated network namespace that socket is private. Keep pathname
+        // listeners blocked even on writable mounts shared with the host.
+        let mode = if mode == NetworkSeccompMode::Restricted
+            && private_network_namespace
+            && fs::symlink_metadata("/dev/nvidia-uvm")
+                .is_ok_and(|metadata| metadata.file_type().is_char_device())
+            && restrict_pathname_socket_creation().unwrap_or(false)
+        {
+            NetworkSeccompMode::RestrictedWithAbstractUnixListeners
+        } else {
+            mode
+        };
         install_network_seccomp_filter_on_current_thread(mode, managed_network)?;
     }
 
@@ -100,6 +117,7 @@ pub(crate) fn apply_sandbox_policies_to_current_thread(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NetworkSeccompMode {
     Restricted,
+    RestrictedWithAbstractUnixListeners,
     ProxyRouted(ProxyRouting),
     VmSocketRestricted,
 }
@@ -142,6 +160,15 @@ fn set_no_new_privs() -> Result<()> {
     Ok(())
 }
 
+fn restrict_pathname_socket_creation() -> Result<bool> {
+    let status = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
+        .handle_access(AccessFs::MakeSock)?
+        .create()?
+        .restrict_self()?;
+    Ok(status.ruleset == RulesetStatus::FullyEnforced)
+}
+
 /// Installs Landlock file-system rules on the current thread allowing read
 /// access to the entire file-system while restricting write access to
 /// `/dev/null` and the provided list of `writable_roots`.
@@ -172,7 +199,7 @@ fn install_filesystem_landlock_rules_on_current_thread(
 
     let status = ruleset.restrict_self()?;
 
-    if status.ruleset == landlock::RulesetStatus::NotEnforced {
+    if status.ruleset == RulesetStatus::NotEnforced {
         return Err(CodexErr::Sandbox(SandboxErr::LandlockRestrict));
     }
 
@@ -242,12 +269,15 @@ fn install_network_seccomp_filter_on_current_thread(
     deny_syscall(&mut rules, libc::SYS_io_uring_register);
 
     match mode {
-        NetworkSeccompMode::Restricted => {
+        NetworkSeccompMode::Restricted
+        | NetworkSeccompMode::RestrictedWithAbstractUnixListeners => {
             deny_syscall(&mut rules, libc::SYS_connect);
             deny_syscall(&mut rules, libc::SYS_accept);
             deny_syscall(&mut rules, libc::SYS_accept4);
-            deny_syscall(&mut rules, libc::SYS_bind);
-            deny_syscall(&mut rules, libc::SYS_listen);
+            if mode == NetworkSeccompMode::Restricted {
+                deny_syscall(&mut rules, libc::SYS_bind);
+                deny_syscall(&mut rules, libc::SYS_listen);
+            }
             deny_syscall(&mut rules, libc::SYS_getpeername);
             deny_syscall(&mut rules, libc::SYS_getsockname);
             deny_syscall(&mut rules, libc::SYS_shutdown);

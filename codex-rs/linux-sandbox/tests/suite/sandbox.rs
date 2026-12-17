@@ -636,6 +636,63 @@ async fn bwrap_populates_minimal_dev_nodes() {
 }
 
 #[tokio::test]
+async fn bwrap_gpu_access_preserves_filesystem_and_network_restrictions() {
+    let Some(gpu) = ["/dev/nvidia0", "/dev/dri/renderD128", "/dev/kfd"]
+        .into_iter()
+        .find(|path| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+        })
+    else {
+        eprintln!("skipping bwrap GPU test: no accessible GPU device");
+        return;
+    };
+    if should_skip_bwrap_tests().await {
+        eprintln!("skipping bwrap GPU test: bwrap sandbox prerequisites are unavailable");
+        return;
+    }
+
+    let workspace = tempfile::tempdir().expect("create writable workspace");
+    let inside = workspace.path().join("output");
+    let outside = NamedTempFile::new().expect("create file outside the workspace");
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("start a listener outside the sandbox");
+    let port = listener.local_addr().expect("get listener address").port();
+    let output = run_cmd_result_with_writable_roots(
+        &[
+            "bash",
+            "-c",
+            r#"
+                set -e
+                test -c "$1"
+                exec 3<>"$1"
+                printf inside > "$2"
+                if (printf outside > "$3") 2>/dev/null; then exit 2; fi
+                if (exec 4<>"/dev/tcp/127.0.0.1/$4") 2>/dev/null; then exit 3; fi
+            "#,
+            "gpu-probe",
+            gpu,
+            inside.to_str().expect("workspace path is UTF-8"),
+            outside.path().to_str().expect("outside path is UTF-8"),
+            &port.to_string(),
+        ],
+        &[workspace.path().to_path_buf()],
+        NETWORK_TIMEOUT_MS,
+        /*use_legacy_landlock*/ false,
+        /*network_access*/ false,
+    )
+    .await
+    .expect("sandboxed GPU probe should execute");
+
+    assert_eq!(output.exit_code, 0, "{}", output.stderr.text);
+    assert_eq!(std::fs::read_to_string(inside).unwrap(), "inside");
+    assert_eq!(outside.as_file().metadata().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn bwrap_preserves_writable_dev_shm_bind_mount() {
     if should_skip_bwrap_tests().await {
         eprintln!("skipping bwrap test: bwrap sandbox prerequisites are unavailable");

@@ -208,11 +208,14 @@ pub fn run_main() -> ! {
         } else {
             None
         };
+        let private_network_namespace =
+            !network_sandbox_policy.is_enabled() && !allow_network_for_proxy;
         if let Err(e) = apply_sandbox_policies_to_current_thread(
             &file_system_sandbox_policy,
             network_sandbox_policy,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
+            private_network_namespace,
             managed_network.as_ref(),
             allow_network_for_proxy.then_some(routing),
         ) {
@@ -324,6 +327,7 @@ pub fn run_main() -> ! {
             network_sandbox_policy,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
+            /*private_network_namespace*/ false,
             managed_network.as_ref(),
             /*proxy_routing*/ None,
         ) {
@@ -355,6 +359,7 @@ pub fn run_main() -> ! {
             } else {
                 bwrap_network_mode(network_sandbox_policy, allow_network_for_proxy)
             },
+            mount_gpu_devices: true,
             mask_wsl_interop: !file_system_sandbox_policy.has_full_disk_write_access()
                 && Path::new(WSL_INTEROP_DIR).is_dir(),
             mask_wslg_distro: (!file_system_sandbox_policy.has_full_disk_write_access()
@@ -405,6 +410,7 @@ pub fn run_main() -> ! {
         network_sandbox_policy,
         &sandbox_policy_cwd,
         /*apply_landlock_fs*/ true,
+        /*private_network_namespace*/ false,
         managed_network.as_ref(),
         /*proxy_routing*/ None,
     ) {
@@ -645,6 +651,8 @@ fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap
         Path::new("/"),
         BwrapOptions {
             mount_proc: true,
+            require_command_cwd: false,
+            mount_gpu_devices: false,
             // The alias check must see the same WSL masks as the main sandbox.
             ..options
         },

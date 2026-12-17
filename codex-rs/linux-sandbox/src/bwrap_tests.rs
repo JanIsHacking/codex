@@ -20,6 +20,20 @@ fn default_unreadable_glob_scan_has_no_depth_cap() {
 }
 
 #[test]
+fn gpu_mounts_respect_blocked_nodes_and_ancestors() {
+    let mut args = Vec::new();
+    append_gpu_device_mounts(
+        &mut args,
+        ["/dev/nvidia0", "/dev/nvidia1", "/dev/dri/renderD128"]
+            .map(PathBuf::from)
+            .to_vec(),
+        [Path::new("/dev/nvidia1"), Path::new("/dev/dri")].into_iter(),
+    );
+
+    assert_eq!(args, ["--dev-bind-try", "/dev/nvidia0", "/dev/nvidia0"]);
+}
+
+#[test]
 fn pid_inheritance_and_legacy_proc_modes_read_only() {
     assert_pid_namespace_args(&PermissionProfile::read_only().file_system_sandbox_policy());
 }
